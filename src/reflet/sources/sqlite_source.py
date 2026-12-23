@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+from urllib.parse import quote
 
 from reflet.lens import Cell, Record, RowId, Table
 from reflet.provenance import Provenance
@@ -11,6 +13,16 @@ from reflet.sources import SourceBackend
 
 def _quote_identifier(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
+
+
+def _connect(path: str) -> sqlite3.Connection:
+    """Open an *existing* database only: a plain `connect()` would silently
+    create an empty file for a mistyped path."""
+    uri = "file:" + quote(os.path.abspath(path)) + "?mode=rw"
+    try:
+        return sqlite3.connect(uri, uri=True)
+    except sqlite3.OperationalError as exc:
+        raise ValueError(f"{path}: can't open SQLite database ({exc})") from exc
 
 
 class SqliteSource(SourceBackend):
@@ -26,7 +38,7 @@ class SqliteSource(SourceBackend):
         self.table = table
 
     def read(self) -> Table:
-        conn = sqlite3.connect(self.path)
+        conn = _connect(self.path)
         try:
             conn.row_factory    = sqlite3.Row
             cur                 = conn.execute(f"SELECT * FROM {_quote_identifier(self.table)}")
@@ -66,7 +78,7 @@ class SqliteSource(SourceBackend):
         qcols           = ", ".join(_quote_identifier(c) for c in cols)
         placeholders    = ", ".join("?" for _ in cols)
 
-        conn = sqlite3.connect(self.path)
+        conn = _connect(self.path)
         try:
             with conn:
                 conn.execute(f"DELETE FROM {qtable}")

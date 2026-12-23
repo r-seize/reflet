@@ -136,10 +136,13 @@ class Pipeline:
         on: str,
         other_on: str | None    = None,
         prefix: str | None      = None,
+        how: str                = "inner",
     ) -> Pipeline:
-        """Inner-joins against `other`'s rows by key. Right-hand fields are
-        read-only — see `JoinLens` and the README's Join section."""
-        return self._add(JoinLens(other, on, other_on, prefix))
+        """Joins against `other`'s rows by key. `how="inner"` (default) drops
+        unmatched rows; `how="left"` keeps them with right-hand fields set to
+        `None`. Right-hand fields are read-only — see `JoinLens` and the
+        README's Join section."""
+        return self._add(JoinLens(other, on, other_on, prefix, how))
 
     def constant(self, field: str, value: Any) -> Pipeline:
         return self._add(ConstantLens(field, value))

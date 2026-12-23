@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -27,9 +30,16 @@ from reflet.lenses import (
     SelectLens,
 )
 from reflet.provenance import Provenance
-from reflet.sources import SourceBackend
+from reflet.sources import SourceBackend, render_scalar
 
 Validator = tuple[Callable[[Any], bool], "str | None"]
+
+
+def _csv_cell(value: object, escape_formulas: bool) -> str:
+    text = render_scalar(value)
+    if escape_formulas and isinstance(value, str) and text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
 
 
 class FieldProxy:
@@ -131,7 +141,19 @@ class _SyncUndo:
     source_table: Table
 
 
-_UndoAction = _EditUndo | _SyncUndo
+@dataclass(frozen=True)
+class _StructUndo:
+    """Snapshot of the view's rows and pending structural changes, taken
+    around an `insert()`/`delete()` so either can be undone and redone."""
+
+    table: Table
+    dirty: frozenset[RowId]
+    inserts: dict[RowId, Record]
+    deletes: frozenset[RowId]
+    tombstones: frozenset[RowId]
+
+
+_UndoAction = _EditUndo | _SyncUndo | _StructUndo
 
 # Lenses through which View.insert() has no well-defined inverse: a select()
 # hides source fields an insert would need a value for, and an aggregate()'s
@@ -204,6 +226,58 @@ class View:
             return [{k: c.value for k, c in r.fields.items()} for r in self._table]
         return [{k: r.fields[k].value for k in fields} for r in self._table]
 
+    def to_json(
+        self,
+        path: str | None         = None,
+        *,
+        fields: list[str] | None = None,
+        indent: int | None       = 2,
+    ) -> str:
+        """Serialize the current view as a JSON array of objects.
+
+        Returns the JSON text; if `path` is given it is also written there
+        (UTF-8). Like `to_dicts()`, this reflects pending, unsynced edits —
+        it never touches the source file.
+        """
+        text = json.dumps(self.to_dicts(fields), indent=indent, default=str, ensure_ascii=False)
+        if path is not None:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+        return text
+
+    def to_csv(
+        self,
+        path: str | None         = None,
+        *,
+        fields: list[str] | None = None,
+        delimiter: str           = ",",
+        escape_formulas: bool    = False,
+    ) -> str:
+        """Serialize the current view as CSV text (header row first).
+
+        Returns the CSV text; if `path` is given it is also written there
+        (UTF-8, `\\n` line endings). `None` values become empty cells. An
+        empty view has no known columns, so it yields an empty string unless
+        `fields` is given.
+
+        Spreadsheet apps run cells starting with `=`, `+`, `-`, `@` (or a tab/CR)
+        as formulas. Pass `escape_formulas=True` to prefix such *text* cells with
+        `'` when the export will be opened in one and the data is untrusted;
+        numbers are left alone, and it is off by default so data round-trips.
+        """
+        rows    = self.to_dicts(fields)
+        names   = fields if fields is not None else (list(rows[0]) if rows else [])
+        buffer  = io.StringIO()
+        if names:
+            writer = csv.writer(buffer, delimiter=delimiter, lineterminator="\n")
+            writer.writerow(names)
+            writer.writerows([_csv_cell(row[n], escape_formulas) for n in names] for row in rows)
+        text = buffer.getvalue()
+        if path is not None:
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(text)
+        return text
+
     def head(self, n: int = 5) -> None:
         """Print the first `n` rows of this (already-run) view as a table.
 
@@ -239,6 +313,26 @@ class View:
         self._redo_stack.clear()
         self._table[index] = record.with_fields(new_fields)
         self._dirty.add(record.rid)
+
+    def _snapshot(self) -> _StructUndo:
+        return _StructUndo(
+            list(self._table),
+            frozenset(self._dirty),
+            dict(self._pending_inserts),
+            frozenset(self._pending_deletes),
+            frozenset(self._pending_tombstones),
+        )
+
+    def _restore(self, snap: _StructUndo) -> None:
+        self._table                = list(snap.table)
+        self._dirty                = set(snap.dirty)
+        self._pending_inserts      = dict(snap.inserts)
+        self._pending_deletes      = set(snap.deletes)
+        self._pending_tombstones   = set(snap.tombstones)
+
+    def _record_struct(self) -> None:
+        self._undo_stack.append(self._snapshot())
+        self._redo_stack.clear()
 
     def _has_pending(self) -> bool:
         return bool(
@@ -316,7 +410,8 @@ class View:
             by_rid[record.rid] = record
         for rid, record in self._pending_inserts.items():
             by_rid[rid] = record
-            self._backend._order.append(rid)
+            if rid not in self._backend._order:
+                self._backend._order.append(rid)
         for rid in self._pending_tombstones:
             tombstone_field = self._tombstone_field
             assert tombstone_field is not None
@@ -343,46 +438,46 @@ class View:
         )
         return changes
 
-    def undo(self) -> bool:
-        """Undo the most recent edit or sync. Returns False if there's nothing to undo.
+    def _swap_source(self, source_table: Table) -> None:
+        """Replace the source rows (undo/redo of a sync) and write them out.
+        Pending structural changes belonged to the old state, so they go."""
+        self._source_table         = source_table
+        self._table                = self._lens.get(self._source_table)
+        self._dirty                = set()
+        self._pending_inserts      = {}
+        self._pending_deletes      = set()
+        self._pending_tombstones   = set()
+        self._backend.write(self._source_table)
 
-        Doesn't (yet) cover `insert()`/`delete()` made since the last sync."""
-        if not self._undo_stack:
+    def _step(self, source: list[_UndoAction], target: list[_UndoAction], *, undoing: bool) -> bool:
+        """Pop one action off `source`, apply it, and push its inverse on `target`."""
+        if not source:
             return False
-        action = self._undo_stack.pop()
+        action = source.pop()
         if isinstance(action, _EditUndo):
             record    = self._table[action.index]
-            prev      = record.fields[action.field]
-            self._redo_stack.append(_EditUndo(action.index, action.field, prev))
+            target.append(_EditUndo(action.index, action.field, record.fields[action.field]))
             new_fields                   = dict(record.fields)
             new_fields[action.field]     = action.cell
             self._table[action.index]    = record.with_fields(new_fields)
+            if not undoing:
+                self._dirty.add(record.rid)
+        elif isinstance(action, _StructUndo):
+            target.append(self._snapshot())
+            self._restore(action)
         else:
-            self._redo_stack.append(_SyncUndo(list(self._source_table)))
-            self._source_table    = action.source_table
-            self._table           = self._lens.get(self._source_table)
-            self._backend.write(self._source_table)
+            target.append(_SyncUndo(list(self._source_table)))
+            self._swap_source(action.source_table)
         return True
+
+    def undo(self) -> bool:
+        """Undo the most recent edit, `insert()`, `delete()` or sync.
+        Returns False if there's nothing to undo."""
+        return self._step(self._undo_stack, self._redo_stack, undoing=True)
 
     def redo(self) -> bool:
-        """Reapply the most recently undone edit or sync. Returns False if none."""
-        if not self._redo_stack:
-            return False
-        action = self._redo_stack.pop()
-        if isinstance(action, _EditUndo):
-            record    = self._table[action.index]
-            prev      = record.fields[action.field]
-            self._undo_stack.append(_EditUndo(action.index, action.field, prev))
-            new_fields                   = dict(record.fields)
-            new_fields[action.field]     = action.cell
-            self._table[action.index]    = record.with_fields(new_fields)
-            self._dirty.add(record.rid)
-        else:
-            self._undo_stack.append(_SyncUndo(list(self._source_table)))
-            self._source_table    = action.source_table
-            self._table           = self._lens.get(self._source_table)
-            self._backend.write(self._source_table)
-        return True
+        """Reapply the most recently undone action. Returns False if none."""
+        return self._step(self._redo_stack, self._undo_stack, undoing=False)
 
     def why_not(self, rid: RowId) -> str:
         """Explain why the source row identified by `rid` is absent from the view."""
@@ -468,6 +563,7 @@ class View:
                 "check filter(..., defaults=...)"
             )
 
+        self._record_struct()
         self._pending_inserts[rid] = new_record
         self._dirty.add(rid)
         self._table.append(view_rows[0])
@@ -485,9 +581,11 @@ class View:
         contributing    = record.rid if isinstance(record.rid, tuple) else (record.rid,)
 
         if on_delete == "ignore":
+            self._record_struct()
             del self._table[index]
             return
         if on_delete == "delete":
+            self._record_struct()
             self._pending_deletes.update(contributing)
             del self._table[index]
             return
@@ -499,6 +597,7 @@ class View:
                     f"tombstone field {self._tombstone_field!r} isn't a column in "
                     f"{self._backend.path!r}; add it to the source first"
                 )
+            self._record_struct()
             self._pending_tombstones.update(contributing)
             del self._table[index]
             return

@@ -63,6 +63,7 @@ view[0].customer.why()            # provenance chain
 - [Errors](#errors)
   - [Common mistakes](#common-mistakes)
 - [CLI](#cli)
+- [Security notes](#security-notes)
 - [Development](#development)
 - [Compatibility](#compatibility)
 - [Scope](#scope)
@@ -126,7 +127,7 @@ feature below has its own runnable example too:
 | [`example_pipeline.py`](examples/example_pipeline.py) | `filter`/`rename`/`map`, edit + `sync()`, `.why()` |
 | [`provenance_and_validation.py`](examples/provenance_and_validation.py) | `.why()`, `.validate()`, `why_not()`, `impact()` |
 | [`insert_delete.py`](examples/insert_delete.py) | `insert()`, all three `on_delete` policies |
-| [`join_example.py`](examples/join_example.py) | `join()`, read-only right-hand fields |
+| [`join_example.py`](examples/join_example.py) | `join()` (inner and left), read-only right-hand fields |
 | [`sources_example.py`](examples/sources_example.py) | SQLite (`table=`) and nested-JSON (`rows_at=`) sources |
 | [`watch_example.py`](examples/watch_example.py) | `view.watch()` (blocking, polling), `on_change` |
 | [`declarative_pipeline.py`](examples/declarative_pipeline.py) + [`.json`](examples/declarative_pipeline.json) | building a pipeline from a JSON spec, and running it via the CLI |
@@ -171,6 +172,8 @@ for row in view: ...   # iterate all rows
 view.rows              # all rows as a tuple, instead of iterating
 view.to_dicts()        # the current view as plain list[dict] — quick inspection, interop
 view.to_dicts(fields=["price", "name"])  # select/order just these columns
+view.to_json("out.json")   # JSON array of objects (also returned as text)
+view.to_csv("out.csv", fields=["name", "price"])  # CSV with a header row
 repr(pipeline)         # Pipeline('clients.csv', lenses=[filter(...), rename({...})])
 repr(view)             # View(3 rows, fields=['id', 'name', ...], source='clients.csv')
 pipeline.preview(5)    # run() + print the first 5 rows as a table, no loop needed
@@ -331,8 +334,9 @@ fields into one view field.
 
 ### `join`
 
-Inner-joins against another `Pipeline`'s rows by key. Rows with no match on
-the right are dropped, like `filter`.
+Joins against another `Pipeline`'s rows by key. With `how="inner"` (the
+default), rows with no match on the right are dropped, like `filter`; with
+`how="left"` they are kept, with every right-hand field set to `None`.
 
 ```python
 orders = rf.Source("orders.csv", key="order_id")
@@ -435,7 +439,8 @@ for now, not a silent guess).
 
 Writes themselves are atomic: reflet writes to a temp file in the same
 directory and `os.replace()`s it into place, so a crash or a concurrent
-reader never sees a half-written source file.
+reader never sees a half-written source file. The original file's permission
+bits are kept, and a symlinked source is written through (the link survives).
 
 ## Undo, redo, and the journal
 
@@ -451,7 +456,8 @@ writes that reversion back out); undoing an uncommitted edit just restores
 the in-memory value. Both return `False` if there's nothing to do.
 `view.journal` only records writes that were actually committed by
 `sync()` — previews via `diff()`/`dry_run=True` never appear in it.
-`undo()`/`redo()` don't (yet) cover `insert()`/`delete()`.
+`undo()`/`redo()` also cover `insert()` and `delete()` (all three `on_delete`
+policies), so a row added or removed since the last `sync()` can be taken back.
 
 ## Validation
 
@@ -556,7 +562,8 @@ view = pipeline_from_json("pipeline.json").run()
 python -m reflet show pipeline.json    # the CLI also accepts a spec directly
 ```
 
-Supported steps: `filter` (one field/`cmp`/`value` — `==`, `!=`, `<`, `<=`,
+The `source` object accepts `path`, `key`, `tombstone_field`, `table`,
+`rows_at`, and `delimiter`. Supported steps: `filter` (one field/`cmp`/`value` — `==`, `!=`, `<`, `<=`,
 `>`, `>=`, `in`, `not in`), `rename`, `select`, `sort`, `constant`,
 `aggregate` (`agg_fn` is a name: `sum`/`min`/`max`/`count`/`avg`), and `map`
 (`transform`: `scale`/`offset`). `compute`, `validate`, and any custom
@@ -572,7 +579,7 @@ closures for its callables, which have no general way back to a spec.
 | CSV | `.csv` | Values are best-effort type-inferred (`int`/`float`/`bool`/`str`) on read; a leading BOM is stripped transparently; `delimiter=";"` for non-comma files |
 | JSON | `.json` | A flat JSON array of objects |
 | Nested JSON | `.json`, `rows_at="servers"` | A list nested inside a larger document; everything else in the document is preserved byte-for-byte on write-back |
-| SQLite | `.sqlite`/`.sqlite3`/`.db`, `table="clients"` | Via the stdlib `sqlite3` module; write-back replaces the table's rows in one transaction |
+| SQLite | `.sqlite`/`.sqlite3`/`.db`, `table="clients"` | Via the stdlib `sqlite3` module; the database must already exist (a mistyped path is an error, not a new empty file); write-back replaces the table's rows in one transaction |
 
 All support read and write-back, atomic writes (SQLite via its own
 transactions), and an optional `key=`. `rf.Source(path, key=None, table=None,
@@ -622,7 +629,16 @@ python -m reflet show examples/example_pipeline.py
 python -m reflet show examples/example_pipeline.py --json
 python -m reflet why examples/example_pipeline.py 0 customer
 python -m reflet fields examples/example_pipeline.py
+python -m reflet diff pipeline.py             # what edit(view) would write
+python -m reflet apply --dry-run pipeline.py  # same, via apply
+python -m reflet apply pipeline.py            # edit(view), then sync()
 ```
+
+`diff` and `apply` additionally look for an optional module-level
+`edit(view)` function in a `.py` script, call it on the freshly-run view, and
+then show (`diff`, `apply --dry-run`) or write (`apply`) the resulting
+changes. Without an `edit` function there is nothing to change, and they
+print `(no changes)`.
 
 `show`, `why`, and `fields` all expect the script to define a module-level
 `pipeline = rf.Source(...)...` (or a declarative `.json` spec). `show`
@@ -635,6 +651,32 @@ Expected failures (a missing script, an unknown field, a row index out of
 range, ...) print a one-line `error: ...` message to stderr and exit with
 status 1 — not a raw Python traceback. An unexpected bug still shows its
 full traceback, so it stays debuggable.
+
+## Security notes
+
+reflet has no runtime dependencies and never calls `eval()`, but a few things
+are worth knowing before pointing it at files you don't control:
+
+- **A `.py` pipeline script is code.** `python -m reflet show|diff|apply
+  script.py` executes the script (via `runpy`), exactly like `python
+  script.py`. Only run scripts you trust. A declarative `.json` spec is data
+  only — it can name files to read and write, but runs no code.
+- **The source path is yours to choose.** reflet reads and rewrites whatever
+  path it is given (`apply`/`sync()` write to it); a spec or script from
+  someone else can therefore overwrite any file you can write to.
+- **CSV exports and spreadsheets.** A text cell such as `=HYPERLINK(...)` runs
+  as a formula when a CSV is opened in Excel/LibreOffice. `view.to_csv(...,
+  escape_formulas=True)` prefixes such cells with `'`; it is off by default
+  so data round-trips unchanged. Source CSVs written back by `sync()` are
+  never altered this way.
+- **SQLite** table/column names are always quoted and values are always bound
+  as parameters, so they can't inject SQL.
+- **Change detection is best-effort.** `SourceConflictError` compares a file
+  hash just before writing; another process can still write in the instant
+  between that check and the atomic replace.
+
+To report a vulnerability, please use GitHub's private vulnerability
+reporting on the repository rather than a public issue.
 
 ## Development
 
@@ -664,9 +706,12 @@ sources, all with atomic writes and an optional stable `key=`; per-cell
 provenance; conflict policies; incremental sync with dry-run/diff;
 source-conflict detection; undo/redo with an edit journal; field-level
 `.validate()`; `why_not()`/`impact()` for tracing the view;
-`insert()`/`delete()` with `on_delete` policies; a polling `watch()` mode; a
+`insert()`/`delete()` with `on_delete` policies (undoable, like edits and
+syncs); `to_dicts()`/`to_json()`/`to_csv()` exports; `join(how="inner"|"left")`;
+a polling `watch()` mode; a
 declarative JSON pipeline format for the lenses that don't need arbitrary
-Python; and a CLI that runs either kind of pipeline.
+Python; and a CLI that runs either kind of pipeline (`show`/`why`/`fields`,
+plus `diff`/`apply` for previewing and applying an `edit(view)` hook).
 
 Out of scope, with why:
 

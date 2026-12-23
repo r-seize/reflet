@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import stat
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -50,12 +51,20 @@ class SourceBackend(ABC):
 
 
 def atomic_write(path: str, write_fn: Callable[[IO[str]], None]) -> None:
-    """Write via a temp file + os.replace so readers never see a partial file."""
-    directory       = os.path.dirname(os.path.abspath(path)) or "."
+    """Write via a temp file + os.replace so readers never see a partial file.
+
+    A symlinked `path` is resolved first, so the link itself survives and its
+    target is what gets replaced; the original file's permission bits are
+    carried over (mkstemp would otherwise leave the file at 0600).
+    """
+    path            = os.path.realpath(path)
+    directory       = os.path.dirname(path) or "."
     fd, tmp_path    = tempfile.mkstemp(dir=directory, prefix=".reflet-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", newline="", encoding="utf-8") as fh:
             write_fn(fh)
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, stat.S_IMODE(os.stat(path).st_mode))
         os.replace(tmp_path, path)
     except BaseException:
         with contextlib.suppress(OSError):

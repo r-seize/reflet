@@ -5,6 +5,41 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-23
+
+### Added
+
+- `undo()`/`redo()` now cover `insert()` and `delete()` (every `on_delete`
+  policy), interleaved with edits and syncs.
+- `View.to_json(path=None, fields=None, indent=2)` and
+  `View.to_csv(path=None, fields=None, delimiter=",")`: serialize the current
+  view (including unsynced edits) as text, optionally writing it to a file.
+- `join(..., how="left")` keeps unmatched left rows, with read-only `None`
+  right-hand fields. The default stays `how="inner"`.
+- CLI `diff <script>` prints what `sync()` would write; CLI
+  `apply [--dry-run] <script>` syncs it (or only previews with `--dry-run`).
+  A `.py` script may define an optional `edit(view)` function that makes the
+  edits to preview/apply.
+
+### Security
+
+- Atomic writes now keep the source file's permission bits (they used to
+  reset to `0600` via the temp file) and write *through* a symlinked source
+  instead of replacing the link.
+- A SQLite source no longer silently creates an empty database file for a
+  mistyped path; it raises a clear `ValueError`.
+- `View.to_csv(..., escape_formulas=True)` (opt-in) neutralizes spreadsheet
+  formula injection in text cells.
+- CI/publish workflows now declare least-privilege `permissions`.
+- README: new "Security notes" section documenting the trust model
+  (`.py` scripts execute code; declarative specs don't).
+
+### Fixed
+
+- Declarative specs now honor `"delimiter"` in `source`.
+- Re-syncing a row inserted, undone and inserted again no longer writes it
+  twice.
+
 ## [0.1.2] - 2026-11-15
 
 A reliability/consolidation release — no breaking changes.

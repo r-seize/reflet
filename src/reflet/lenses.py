@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from reflet.errors import ConflictError, UnknownFieldError
 from reflet.lens import Cell, ConflictPolicy, Lens, Record, RowId, RowKey, Table, index_by_rid
+from reflet.provenance import Provenance
 
 if TYPE_CHECKING:
     from reflet.pipeline import Pipeline
@@ -377,13 +378,14 @@ class AggregateLens(Lens):
 
 
 class JoinLens(Lens):
-    """Inner-joins each row against another pipeline's rows, by key.
+    """Joins each row against another pipeline's rows, by key.
 
     Right-hand fields are **read-only** for now: a true two-way join would
     need a View spanning two backends, which reflet doesn't support yet (see
     the README's Join section). Rows with no match on the right are dropped,
-    same as `filter`. `other` is re-read on every `get()`, so edits made to
-    its file between reads are picked up.
+    same as `filter` — unless `how="left"`, which keeps them with every
+    right-hand field set to `None` (read-only). `other` is re-read on every
+    `get()`, so edits made to its file between reads are picked up.
     """
 
     def __init__(
@@ -392,7 +394,11 @@ class JoinLens(Lens):
         on: str,
         other_on: str | None    = None,
         prefix: str | None      = None,
+        how: str                = "inner",
     ) -> None:
+        if how not in ("inner", "left"):
+            raise ValueError(f"join(): how must be 'inner' or 'left', not {how!r}")
+        self.how         = how
         self.other       = other
         self.on          = on
         self.other_on    = other_on or on
@@ -400,7 +406,11 @@ class JoinLens(Lens):
         self.name        = f"join(on={on})"
 
     def get(self, s: Table) -> Table:
-        right_table                        = self.other.run()._table
+        right_view                         = self.other.run()
+        right_table                        = right_view._table
+        right_names                        = (
+            list(right_table[0].fields) if right_table else list(self.other.backend.fieldnames)
+        )
         right_by_key: dict[Any, Record]    = {}
         for r in right_table:
             right_by_key.setdefault(r.fields[self.other_on].value, r)
@@ -408,17 +418,22 @@ class JoinLens(Lens):
         out = []
         for r in s:
             match = right_by_key.get(r.fields[self.on].value)
-            if match is None:
+            if match is None and self.how == "inner":
                 continue
             fields = dict(r.fields)
-            for name, cell in match.fields.items():
+            for name in right_names:
                 out_name = f"{self.prefix}{name}" if self.prefix else name
                 if out_name in fields:
                     raise ValueError(
                         f"join(): right-hand field {name!r} collides with a left "
                         "field of the same name; pass prefix=..."
                     )
-                fields[out_name] = Cell(cell.value, cell.prov, readonly=True)
+                if match is None:
+                    prov = Provenance(self.other.backend.path, name).step("join [no match]")
+                    fields[out_name] = Cell(None, prov, readonly=True)
+                else:
+                    cell = match.fields[name]
+                    fields[out_name] = Cell(cell.value, cell.prov, readonly=True)
             out.append(r.with_fields(fields))
         return out
 

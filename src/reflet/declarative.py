@@ -91,6 +91,7 @@ def pipeline_from_dict(spec: dict[str, Any]) -> Pipeline:
         tombstone_field    = src.get("tombstone_field"),
         table              = src.get("table"),
         rows_at            = src.get("rows_at"),
+        delimiter          = src.get("delimiter", ","),
     )
 
     for step in spec.get("steps", []):
